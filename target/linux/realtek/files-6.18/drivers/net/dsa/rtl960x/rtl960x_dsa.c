@@ -8,9 +8,11 @@
 
 #include <linux/bitfield.h>
 #include <linux/if_bridge.h>
+#include <linux/if_vlan.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_mdio.h>
 #include <linux/phy.h>
 #include <linux/phylink.h>
 #include <linux/platform_device.h>
@@ -22,6 +24,10 @@
 #include "rtl960x_l2.h"
 #include "rtl960x_vlan.h"
 
+/* Family-specific data and limits */
+#define RTL960X_PHYADDRMAX		3
+#define RTL960X_PAGE_SELECT		31
+
 /* Forced MAC ability of a port, used to force the CPU ports' link up */
 #define RTL960X_FORCE_P_ABLTY_REG(_port)	(0x1cc + (_port) * 4)
 #define   RTL960X_FORCE_P_ABLTY_NWAY		BIT(7)
@@ -31,12 +37,38 @@
 #define   RTL960X_FORCE_P_ABLTY_SPEED_1000	2
 #define RTL960X_ABLTY_FORCE_MODE_REG(_port)	(0x238 + (_port) * 4)
 
+#define RTL960X_CPU_TAG_INSERT_CTRL		(0x230f4)
+#define RTL960X_CPU_TAG_AWARE_CTRL		(0x230f8)
+
 /*
  * Preferred CPU port for the user ports when the device tree describes more
  * than one. Port 7 can also be a CPU port (GMAC2) but is muxed with the
  * second HSGMII SerDes, so keep GMAC0 on port 9 as the default.
  */
 #define RTL960X_DEFAULT_CPU_PORT		9
+
+/* PHY indirect access registers */
+#define RTL960X_GPHY_INDIRECT_WRITE_DATA_REG		0x0
+#define RTL960X_GPHY_INDIRECT_COMMAND_REG		0x4
+#define   RTL960X_INDIRECT_COMMAND_RW_MASK		BIT(22)
+#define     RTL960X_INDIRECT_COMMAND_RW_READ		0
+#define     RTL960X_INDIRECT_COMMAND_RW_WRITE		1
+#define   RTL960X_INDIRECT_COMMAND_RUN			BIT(21)
+#define   RTL960X_INDIRECT_COMMAND_PHYID_MASK		GENMASK(20, 16)
+#define   RTL960X_INDIRECT_COMMAND_OCP_ADDR_MASK	GENMASK(15, 0)
+#define RTL960X_GPHY_INDIRECT_READ_DATA_REG		0x8
+#define   RTL960X_GPHY_STATUS_BUSY			BIT(16)
+#define   RTL960X_GPHY_READ_DATA_MASK			GENMASK(15, 0)
+
+#define RTL960X_WRAP_GPHY_MISC			0x114
+#define   RTL960X_PHY_PATCH_DONE		BIT(0)
+
+/* The PHY OCP addresses of PHY registers 0~16, 24~31 start here */
+#define RTL960X_PHY_OCP_ADDR_PHYREG_BASE	0xa400
+
+#define RTL960X_PHY_OCP_ADDR_EEE_ABLE		0xA5C4
+#define RTL960X_PHY_OCP_ADDR_EEE_ADV		0xA5D0
+#define RTL960X_PHY_OCP_ADDR_EEE_LPABLE		0xA5D2
 
 /*
  * Port isolation registers - one egress portmask per port. Bits 28:11 are
@@ -64,6 +96,110 @@
 #define   RTL960X_LUT_LEARN_OVER_ACT_MASK(_port)	(0x3 << ((_port) * 2))
 #define   RTL960X_LUT_LEARN_OVER_ACT_FORWARD	0	/* forward, do not learn */
 
+/* Broadcast flooding port mask */
+#define RTL960X_UNKNOWN_BROADCAST_FLOOD	  0x1c028
+
+/* Unknown multicast DA flooding port mask */
+#define RTL960X_UNKNOWN_MULTICAST_FLOOD	  0x1c02c
+
+/* Unknown unicast DA flooding port mask */
+#define RTL960X_UNKNOWN_UNICAST_FLOOD	0x1c030
+
+#define RTL960X_SUPPORTED_BRIDGE_FLAGS \
+		(BR_LEARNING | BR_FLOOD | BR_BCAST_FLOOD)
+
+/* Per port MIB statistics */
+#define RTL960X_STAT_PORT_MIB_BASE		(0x32000)
+#define RTL960X_STAT_PORT_MIB(x)		(RTL960X_STAT_PORT_MIB_BASE + (x) * 0x80)
+/* Each define is an offset of RTL960X_STAT_PORT_MIB */
+#define   RTL960X_IF_OUT_BROADCAST_PKTS		(0x64)
+#define   RTL960X_IF_OUT_MULTICAST_PKTS		(0x60)
+#define   RTL960X_IF_OUT_UCAST_PKTS		(0x5c)
+#define   RTL960X_DOT1D_TP_PORT_IN_DISCARDS	(0x58)
+#define   RTL960X_ETHER_STATS_TX_PKTS_1519_TO_MAX_OCTETS	(0x50)
+#define   RTL960X_IF_OUT_DISCARDS		(0x4c)
+#define   RTL960X_DOT3_OUT_PAUSE_FRAMES		(0x48)
+#define   RTL960X_DOT3_STATS_EXCESSIVE_COLLISIONS	(0x44)
+#define   RTL960X_ETHER_STATS_COLLISIONS	(0x40)
+#define   RTL960X_DOT3_STATS_LATE_COLLISIONS	(0x3c)
+#define   RTL960X_DOT3_STATS_DEFERRED_TRANSMISSIONS	(0x38)
+#define   RTL960X_DOT3_STATS_MULTIPLE_COLLISION_FRAMES	(0x34)
+#define   RTL960X_DOT3_STATS_SINGLE_COLLISION_FRAMES	(0x30)
+#define   RTL960X_IF_OUT_OCTETS			(0x28) /* 64 bits */
+#define   RTL960X_ETHER_STATS_TX_PKTS_1024_TO_1518_OCTETS	(0x24)
+#define   RTL960X_ETHER_STATS_TX_PKTS_512_TO_1023_OCTETS	(0x20)
+#define   RTL960X_ETHER_STATS_TX_PKTS_256_TO_511_OCTETS	(0x1c)
+#define   RTL960X_ETHER_STATS_TX_PKTS_128_TO_255_OCTETS	(0x18)
+#define   RTL960X_ETHER_STATS_TX_PKTS_65_TO_127_OCTETS	(0x14)
+#define   RTL960X_ETHER_STATS_TX_PKTS_64_OCTETS	(0x10)
+#define   RTL960X_ETHER_STATS_TX_OVERSIZE_PKTS	(0xc)
+#define   RTL960X_ETHER_STATS_TX_UNDERSIZE_PKTS	(0x8)
+#define   RTL960X_ETHER_STATS_TX_BROADCAST_PKTS	(0x4)
+#define   RTL960X_ETHER_STATS_TX_MULTICAST_PKTS	(0x0)
+#define STAT_RX_OFFSET	(0x600)
+#define   RTL960X_ETHER_STATS_RX_PKTS_1024_TO_1518_OCTETS	(STAT_RX_OFFSET + 0x54)
+#define   RTL960X_ETHER_STATS_RX_PKTS_512_TO_1023_OCTETS	(STAT_RX_OFFSET + 0x50)
+#define   RTL960X_ETHER_STATS_RX_PKTS_256_TO_511_OCTETS	(STAT_RX_OFFSET + 0x4c)
+#define   RTL960X_ETHER_STATS_RX_PKTS_128_TO_255_OCTETS	(STAT_RX_OFFSET + 0x48)
+#define   RTL960X_ETHER_STATS_RX_PKTS_65_TO_127_OCTETS	(STAT_RX_OFFSET + 0x44)
+#define   RTL960X_ETHER_STATS_RX_PKTS_64_OCTETS	(STAT_RX_OFFSET + 0x40)
+#define   RTL960X_ETHER_STATS_RX_OVERSIZE_PKTS	(STAT_RX_OFFSET + 0x3c)
+#define   RTL960X_ETHER_STATS_RX_UNDERSIZE_PKTS	(STAT_RX_OFFSET + 0x38)
+#define   RTL960X_ETHER_STATS_RX_PKTS_1519_TO_MAX_OCTETS	(STAT_RX_OFFSET + 0x30)
+#define   RTL960X_IF_IN_BROADCAST_PKTS		(STAT_RX_OFFSET + 0x2c)
+#define   RTL960X_IF_IN_MULTICAST_PKTS		(STAT_RX_OFFSET + 0x28)
+#define   RTL960X_ETHER_STATS_DROP_EVENTS	(STAT_RX_OFFSET + 0x24)
+#define   RTL960X_IF_IN_UCAST_PKTS		(STAT_RX_OFFSET + 0x20)
+#define   RTL960X_ETHER_STATS_JABBERS		(STAT_RX_OFFSET + 0x1c)
+#define   RTL960X_ETHER_STATS_FRAGMENTS		(STAT_RX_OFFSET + 0x18)
+#define   RTL960X_DOT3_CONTROL_IN_UNKNOWN_OPCODES	(STAT_RX_OFFSET + 0x14)
+#define   RTL960X_DOT3_IN_PAUSE_FRAMES		(STAT_RX_OFFSET + 0x10)
+#define   RTL960X_DOT3_STATS_SYMBOL_ERRORS	(STAT_RX_OFFSET + 0xc)
+#define   RTL960X_ETHER_STATS_CRC_ALIGN_ERRORS	(STAT_RX_OFFSET + 0x8)
+#define   RTL960X_IF_IN_OCTETS			(STAT_RX_OFFSET + 0x0) /* 64 bits */
+#define RTL960X_STAT_PORT_OAM_MIB(x)		(RTL960X_STAT_PORT_MIB_BASE + (x) * 0x8)
+#define STAT_OAM_OFFSET	(0xc00)
+#define   RTL960X_OUT_OAM_PDU_PKTS	(STAT_OAM_OFFSET + 0x0)
+#define   RTL960X_IN_OAM_PDU_PKTS	(STAT_OAM_OFFSET + 0x4)
+
+#define RTL960X_STAT_CTRL		0x34000
+#define RTL960X_STAT_PORT_RESET		0x34014
+#define RTL960X_STAT_RESET		0x34018
+#define   STAT_RESET_STATUS		BIT(3)
+#define RTL960X_STAT_RESET_CONFIG	0x3401c
+#define   STAT_RESET_CMD		BIT(5)
+
+#define RTL960X_ACCEPT_MAX_LEN(x)	(0x11028 + (x) * 4)
+#define   RTL960X_ACCEPT_MAX_LEN_MASK	GENMASK(13, 0)
+#define RTL960X_MAX_PACKET_LENGTH	0x3fff
+/* Ethernet header, two stacked VLAN tags (802.1ad QinQ) and FCS */
+#define RTL960X_FRAME_OVERHEAD		(ETH_HLEN + 2 * VLAN_HLEN + ETH_FCS_LEN)
+
+struct rtl960x_mib_counter {
+	u32 offset;
+	u32 length;
+	const char *name;
+};
+
+#define MIB_DESC(_o, _l, _n)	\
+	{			\
+		.offset = (_o),	\
+		.length = (_l),	\
+		.name = (_n),	\
+	}
+
+static const struct rtl960x_mib_counter rtl960x_mib_counters[] = {
+	MIB_DESC(RTL960X_ETHER_STATS_TX_MULTICAST_PKTS, 1, "etherStatsTxMulticastPkts"),
+	MIB_DESC(RTL960X_ETHER_STATS_TX_BROADCAST_PKTS, 1, "etherStatsTxBroadcastPkts"),
+	MIB_DESC(RTL960X_ETHER_STATS_TX_UNDERSIZE_PKTS, 1, "etherStatsTxUndersizePkts"),
+	MIB_DESC(RTL960X_ETHER_STATS_TX_OVERSIZE_PKTS, 1, "etherStatsTxOversizePkts"),
+	MIB_DESC(RTL960X_ETHER_STATS_COLLISIONS, 1, "etherStatsCollisions"),
+	MIB_DESC(RTL960X_IF_OUT_DISCARDS, 1, "ifOutDiscards"),
+	MIB_DESC(RTL960X_DOT1D_TP_PORT_IN_DISCARDS, 1, "dot1dTpPortInDiscards"),
+	MIB_DESC(RTL960X_ETHER_STATS_DROP_EVENTS, 1, "etherStatsDropEvents"),
+	MIB_DESC(RTL960X_ETHER_STATS_CRC_ALIGN_ERRORS, 1, "etherStatsCrcAlignErrors"),
+};
+
 enum rtl960x_stp_state {
 	RTL960X_STP_STATE_DISABLED = 0,
 	RTL960X_STP_STATE_BLOCKING = 1,
@@ -73,7 +209,22 @@ enum rtl960x_stp_state {
 
 static int rtl960x_cpu_port_setup(struct rtl960x_dsa *priv, int port)
 {
+	u32 gmac_id;
 	int ret;
+
+	switch (port) {
+	case RTL960X_DEFAULT_CPU_PORT:
+		gmac_id = 0;
+		break;
+	case 10:
+		gmac_id = 1;
+		break;
+	case 7:
+		gmac_id = 2;
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	/* Force the link to the GMAC up at 1000/full */
 	ret = regmap_write(priv->map, RTL960X_FORCE_P_ABLTY_REG(port),
@@ -85,8 +236,16 @@ static int rtl960x_cpu_port_setup(struct rtl960x_dsa *priv, int port)
 	if (ret)
 		return ret;
 
-	return regmap_write(priv->map, RTL960X_ABLTY_FORCE_MODE_REG(port),
-			    0xffff);
+	ret = regmap_write(priv->map, RTL960X_ABLTY_FORCE_MODE_REG(port),
+			   0xffff);
+	if (ret)
+		return ret;
+
+	ret = regmap_set_bits(priv->map, RTL960X_CPU_TAG_INSERT_CTRL, BIT(gmac_id));
+	if (ret)
+		return ret;
+
+	return regmap_set_bits(priv->map, RTL960X_CPU_TAG_AWARE_CTRL, BIT(gmac_id));
 }
 
 static int rtl960x_port_set_isolation(struct rtl960x_dsa *priv, int port,
@@ -109,6 +268,519 @@ static int rtl960x_port_remove_isolation(struct rtl960x_dsa *priv, int port,
 				 mask);
 }
 
+static int rtl960x_phy_poll_busy(struct rtl960x_dsa *priv)
+{
+	u32 val;
+
+	return regmap_read_poll_timeout(priv->map,
+					RTL960X_GPHY_INDIRECT_READ_DATA_REG,
+					val, !(val & RTL960X_GPHY_STATUS_BUSY),
+					10, 1000);
+}
+
+static int rtl960x_phy_ocp_run_cmd(struct rtl960x_dsa *priv, int phy,
+				   u32 ocp_addr, u32 cmd_type)
+{
+	u32 val;
+	int ret;
+
+	val = RTL960X_INDIRECT_COMMAND_RUN;
+	val |= FIELD_PREP(RTL960X_INDIRECT_COMMAND_RW_MASK, cmd_type);
+	val |= FIELD_PREP(RTL960X_INDIRECT_COMMAND_PHYID_MASK, phy);
+	val |= FIELD_PREP(RTL960X_INDIRECT_COMMAND_OCP_ADDR_MASK, ocp_addr);
+	ret = regmap_write(priv->map, RTL960X_GPHY_INDIRECT_COMMAND_REG, val);
+	if (ret)
+		return ret;
+
+	return rtl960x_phy_poll_busy(priv);
+}
+
+static int rtl960x_phy_ocp_read(struct rtl960x_dsa *priv, int phy,
+				  u32 ocp_addr, u16 *data)
+{
+	u32 val;
+	int ret;
+
+	mutex_lock(&priv->map_lock);
+
+	ret = rtl960x_phy_poll_busy(priv);
+	if (ret)
+		goto out;
+
+	ret = rtl960x_phy_ocp_run_cmd(priv, phy, ocp_addr,
+				      RTL960X_INDIRECT_COMMAND_RW_READ);
+	if (ret)
+		goto out;
+
+	/* Get PHY register data */
+	ret = regmap_read(priv->map, RTL960X_GPHY_INDIRECT_READ_DATA_REG, &val);
+	if (ret)
+		goto out;
+
+	*data = val & RTL960X_GPHY_READ_DATA_MASK;
+
+out:
+	mutex_unlock(&priv->map_lock);
+
+	return ret;
+}
+
+static int rtl960x_phy_ocp_write(struct rtl960x_dsa *priv, int phy,
+				 u32 ocp_addr, u16 data)
+{
+	int ret;
+
+	mutex_lock(&priv->map_lock);
+
+	ret = rtl960x_phy_poll_busy(priv);
+	if (ret)
+		goto out;
+
+	/* Set PHY register data */
+	ret = regmap_write(priv->map, RTL960X_GPHY_INDIRECT_WRITE_DATA_REG, data);
+	if (ret)
+		goto out;
+
+	ret = rtl960x_phy_ocp_run_cmd(priv, phy, ocp_addr,
+				      RTL960X_INDIRECT_COMMAND_RW_WRITE);
+	if (ret)
+		goto out;
+
+	ret = rtl960x_phy_poll_busy(priv);
+	if (ret)
+		goto out;
+
+out:
+	mutex_unlock(&priv->map_lock);
+
+	return ret;
+}
+
+static int rtl960x_user_mdio_read(struct mii_bus *bus, int phy, int regnum)
+{
+	struct rtl960x_dsa *priv = bus->priv;
+	u32 ocp_addr;
+	u16 val;
+	int ret;
+
+	if (phy > RTL960X_PHYADDRMAX)
+		return -EINVAL;
+
+	if (regnum == RTL960X_PAGE_SELECT)
+		return priv->page[phy];
+	else if (regnum > 15 && regnum < 24)
+		ocp_addr = ((priv->page[phy] & 0xfff) << 4) + (regnum - 16) * 2;
+	else
+		ocp_addr = RTL960X_PHY_OCP_ADDR_PHYREG_BASE + regnum * 2;
+
+	ret = rtl960x_phy_ocp_read(priv, phy, ocp_addr, &val);
+	if (ret) {
+		dev_err(priv->dev,
+			"failed to read PHY%d reg %02x @ %04x, ret %pe\n", phy,
+			regnum, ocp_addr, ERR_PTR(ret));
+		return ret;
+	}
+
+	dev_dbg(priv->dev, "read PHY%d register 0x%02x @ %04x, val <- %04x\n",
+		phy, regnum, ocp_addr, val);
+
+	return val;
+}
+
+static int rtl960x_user_mdio_write(struct mii_bus *bus, int phy, int regnum,
+				   u16 val)
+{
+	struct rtl960x_dsa *priv = bus->priv;
+	u32 ocp_addr;
+	int ret;
+
+	if (phy > RTL960X_PHYADDRMAX)
+		return -EINVAL;
+
+	if (regnum == RTL960X_PAGE_SELECT) {
+		if (val >= 0xffff)
+			return -EINVAL;
+
+		priv->page[phy] = val;
+		return 0;
+	} else if (regnum > 15 && regnum < 24) {
+		ocp_addr = ((priv->page[phy] & 0xfff) << 4) + (regnum - 16) * 2;
+	} else {
+		ocp_addr = RTL960X_PHY_OCP_ADDR_PHYREG_BASE + regnum * 2;
+	}
+
+	ret = rtl960x_phy_ocp_write(priv, phy, ocp_addr, val);
+	if (ret) {
+		dev_err(priv->dev,
+			"failed to write PHY%d reg %02x @ %04x, ret %pe\n", phy,
+			regnum, ocp_addr, ERR_PTR(ret));
+		return ret;
+	}
+
+	dev_dbg(priv->dev, "write PHY%d register 0x%02x @ %04x, val -> %04x\n",
+		phy, regnum, ocp_addr, val);
+
+	return 0;
+}
+
+static int rtl960x_user_mdio_read_c45(struct mii_bus *bus, int phy, int devad,
+				      int regnum)
+{
+	struct rtl960x_dsa *priv = bus->priv;
+	u32 ocp_addr;
+	u16 val;
+	int ret;
+
+	if (phy > RTL960X_PHYADDRMAX)
+		return -EINVAL;
+
+	if (devad == MDIO_MMD_PCS && regnum == MDIO_PCS_EEE_ABLE)
+		ocp_addr = RTL960X_PHY_OCP_ADDR_EEE_ABLE;
+	else if (devad == MDIO_MMD_AN && regnum == MDIO_AN_EEE_ADV)
+		ocp_addr = RTL960X_PHY_OCP_ADDR_EEE_ADV;
+	else if (devad == MDIO_MMD_AN && regnum == MDIO_AN_EEE_LPABLE)
+		ocp_addr = RTL960X_PHY_OCP_ADDR_EEE_LPABLE;
+	else
+		/* Only the EEE registers are mapped; others read as 0, as the
+		 * hardware does, so the generic MMD code is not tripped up by
+		 * an error.
+		 */
+		return 0;
+
+	ret = rtl960x_phy_ocp_read(priv, phy, ocp_addr, &val);
+	if (ret) {
+		dev_err(priv->dev, "failed to read PHY%d OCP %04x, ret %d\n",
+			phy, ocp_addr, ret);
+		return ret;
+	}
+
+	return val;
+}
+
+static int rtl960x_user_mdio_write_c45(struct mii_bus *bus, int phy,
+				       int devad, int regnum, u16 val)
+{
+	struct rtl960x_dsa *priv = bus->priv;
+	int ret;
+
+	if (phy > RTL960X_PHYADDRMAX)
+		return -EINVAL;
+
+	/* Only the EEE advertisement register is writable; writes to other
+	 * registers are ignored, as the hardware does.
+	 */
+	if (devad != MDIO_MMD_AN || regnum != MDIO_AN_EEE_ADV)
+		return 0;
+
+	ret = rtl960x_phy_ocp_write(priv, phy, RTL960X_PHY_OCP_ADDR_EEE_ADV, val);
+	if (ret) {
+		dev_err(priv->dev, "failed to write PHY%d OCP %04x, ret %d\n",
+			phy, RTL960X_PHY_OCP_ADDR_EEE_ADV, ret);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int rtl960x_port_mib_reset(struct rtl960x_dsa *priv, u32 pmask)
+{
+	u32 val;
+	int ret;
+
+	ret = regmap_set_bits(priv->map, RTL960X_STAT_PORT_RESET, pmask);
+	if (ret)
+		return ret;
+
+	ret = regmap_set_bits(priv->map, RTL960X_STAT_RESET_CONFIG, STAT_RESET_CMD);
+	if (ret)
+		return ret;
+
+	return regmap_read_poll_timeout(priv->map, RTL960X_STAT_RESET, val,
+					!FIELD_GET(STAT_RESET_STATUS, val),
+					10, 10000);
+}
+
+static void rtl960x_mib_counter_read(struct rtl960x_dsa *priv, int port, u32 offset,
+				     u32 length, u64 *mibvalue)
+{
+	u32 low, high, high1, reg = RTL960X_STAT_PORT_MIB(port) + offset;
+
+	if (length == 2) {
+		regmap_read(priv->map, reg + 4, &high);
+		regmap_read(priv->map, reg, &low);
+		*mibvalue = low;
+		regmap_read(priv->map, reg + 4, &high1);
+		if (high != high1) {
+			regmap_read(priv->map, reg, &low);
+			*mibvalue = low;
+		}
+		*mibvalue |= (u64)high1 << 32;
+	} else {
+		regmap_read(priv->map, reg, &low);
+		*mibvalue = low;
+	}
+}
+
+static void rtl960x_get_ethtool_stats(struct dsa_switch *ds, int port, u64 *data)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+	const struct rtl960x_mib_counter *mib;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rtl960x_mib_counters); i++) {
+		mib = &rtl960x_mib_counters[i];
+
+		rtl960x_mib_counter_read(priv, port, mib->offset, mib->length, data + i);
+	}
+}
+
+static void rtl960x_get_strings(struct dsa_switch *ds, int port, u32 stringset, u8 *data)
+{
+	if (stringset != ETH_SS_STATS)
+		return;
+
+	for (int i = 0; i < ARRAY_SIZE(rtl960x_mib_counters); i++)
+		ethtool_puts(&data, rtl960x_mib_counters[i].name);
+}
+
+static int rtl960x_get_sset_count(struct dsa_switch *ds, int port, int sset)
+{
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
+
+	return ARRAY_SIZE(rtl960x_mib_counters);
+}
+
+static void rtl960x_get_phy_stats(struct dsa_switch *ds, int port,
+				  struct ethtool_eth_phy_stats *phy_stats)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_SYMBOL_ERRORS, 1,
+				 &phy_stats->SymbolErrorDuringCarrier);
+}
+
+static void rtl960x_get_mac_stats(struct dsa_switch *ds, int port,
+				  struct ethtool_eth_mac_stats *mac_stats)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+	u64 data;
+
+	/* The RTL960X exposes MIB objects, which we have to translate into
+	 * IEEE 802.3 Managed Objects. This is not always completely faithful,
+	 * but we try out best. See RFC 3635 for a detailed treatment of the
+	 * subject.
+	 */
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_UCAST_PKTS, 1,
+				 &mac_stats->FramesTransmittedOK);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_SINGLE_COLLISION_FRAMES, 1,
+				 &mac_stats->SingleCollisionFrames);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_MULTIPLE_COLLISION_FRAMES, 1,
+				 &mac_stats->MultipleCollisionFrames);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_UCAST_PKTS, 1,
+				 &mac_stats->FramesReceivedOK);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_OCTETS, 2,
+				 &mac_stats->OctetsTransmittedOK);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_DEFERRED_TRANSMISSIONS, 1,
+				 &mac_stats->FramesWithDeferredXmissions);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_LATE_COLLISIONS, 1,
+				 &mac_stats->LateCollisions);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_EXCESSIVE_COLLISIONS, 1,
+				 &mac_stats->FramesAbortedDueToXSColls);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_OCTETS, 2,
+				 &mac_stats->OctetsReceivedOK);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_MULTICAST_PKTS, 1,
+				 &mac_stats->MulticastFramesXmittedOK);
+	mac_stats->FramesTransmittedOK += mac_stats->MulticastFramesXmittedOK;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_BROADCAST_PKTS, 1,
+				 &mac_stats->BroadcastFramesXmittedOK);
+	mac_stats->FramesTransmittedOK += mac_stats->BroadcastFramesXmittedOK;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_OUT_PAUSE_FRAMES, 1,
+				 &data);
+	mac_stats->FramesTransmittedOK += data;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_DISCARDS, 1, &data);
+	mac_stats->FramesTransmittedOK -= data;
+
+	mac_stats->OctetsTransmittedOK -= 18 * mac_stats->FramesTransmittedOK;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_MULTICAST_PKTS, 1,
+				 &mac_stats->MulticastFramesReceivedOK);
+	mac_stats->FramesReceivedOK += mac_stats->MulticastFramesReceivedOK;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_BROADCAST_PKTS, 1,
+				 &mac_stats->BroadcastFramesReceivedOK);
+	mac_stats->FramesReceivedOK += mac_stats->BroadcastFramesReceivedOK;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_IN_PAUSE_FRAMES, 1,
+				 &data);
+	mac_stats->FramesReceivedOK += data;
+
+	mac_stats->OctetsReceivedOK -= 18 * mac_stats->FramesReceivedOK;
+}
+
+static void rtl960x_get_ctrl_stats(struct dsa_switch *ds, int port,
+				   struct ethtool_eth_ctrl_stats *ctrl_stats)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_CONTROL_IN_UNKNOWN_OPCODES, 1,
+				   &ctrl_stats->UnsupportedOpcodesReceived);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_OUT_PAUSE_FRAMES, 1,
+				   &ctrl_stats->MACControlFramesTransmitted);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_IN_PAUSE_FRAMES, 1,
+				   &ctrl_stats->MACControlFramesReceived);
+}
+
+static const struct ethtool_rmon_hist_range rtl960x_rmon_ranges[] = {
+	{ 0, 64 },
+	{ 65, 127 },
+	{ 128, 255 },
+	{ 256, 511 },
+	{ 512, 1023 },
+	{ 1024, 1518 },
+	{ 1519, RTL960X_MAX_PACKET_LENGTH },
+	{ }
+};
+
+static void rtl960x_get_rmon_stats(struct dsa_switch *ds, int port,
+				   struct ethtool_rmon_stats *rmon_stats,
+				   const struct ethtool_rmon_hist_range **ranges)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_UNDERSIZE_PKTS, 1,
+				 &rmon_stats->undersize_pkts);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_OVERSIZE_PKTS, 1,
+				 &rmon_stats->oversize_pkts);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_FRAGMENTS, 1,
+				 &rmon_stats->fragments);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_JABBERS, 1,
+				 &rmon_stats->jabbers);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_64_OCTETS, 1,
+				 &rmon_stats->hist[0]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_65_TO_127_OCTETS, 1,
+				 &rmon_stats->hist[1]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_128_TO_255_OCTETS, 1,
+				 &rmon_stats->hist[2]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_256_TO_511_OCTETS, 1,
+				 &rmon_stats->hist[3]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_512_TO_1023_OCTETS, 1,
+				 &rmon_stats->hist[4]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_1024_TO_1518_OCTETS, 1,
+				 &rmon_stats->hist[5]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_RX_PKTS_1519_TO_MAX_OCTETS, 1,
+				 &rmon_stats->hist[6]);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_64_OCTETS, 1,
+				 &rmon_stats->hist_tx[0]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_65_TO_127_OCTETS, 1,
+				 &rmon_stats->hist_tx[1]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_128_TO_255_OCTETS, 1,
+				 &rmon_stats->hist_tx[2]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_256_TO_511_OCTETS, 1,
+				 &rmon_stats->hist_tx[3]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_512_TO_1023_OCTETS, 1,
+				 &rmon_stats->hist_tx[4]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_1024_TO_1518_OCTETS, 1,
+				 &rmon_stats->hist_tx[5]);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_TX_PKTS_1519_TO_MAX_OCTETS, 1,
+				 &rmon_stats->hist_tx[6]);
+
+	*ranges = rtl960x_rmon_ranges;
+}
+
+static void rtl960x_get_pause_stats(struct dsa_switch *ds, int port,
+				    struct ethtool_pause_stats *pause_stats)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_OUT_PAUSE_FRAMES, 1,
+				       &pause_stats->tx_pause_frames);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_IN_PAUSE_FRAMES, 1,
+				       &pause_stats->rx_pause_frames);
+}
+
+static void rtl960x_get_stats64(struct dsa_switch *ds, int port,
+				struct rtnl_link_stats64 *s)
+{
+
+	struct rtl960x_dsa *priv = ds->priv;
+	u64 data;
+
+	/* MIB counter doesn't provide a FramesTransmittedOK but instead
+	 * provide stats for Unicast, Broadcast and Multicast frames separately.
+	 * To simulate a global frame counter, read Unicast and addition Multicast
+	 * and Broadcast later
+	 */
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_UCAST_PKTS, 1,
+				 &s->rx_packets);
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_MULTICAST_PKTS, 1,
+				 &s->multicast);
+	s->rx_packets += s->multicast;
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_BROADCAST_PKTS, 1,
+				 &data);
+	s->rx_packets += data;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_UCAST_PKTS, 1,
+				 &s->tx_packets);
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_MULTICAST_PKTS, 1,
+				 &data);
+	s->tx_packets += data;
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_BROADCAST_PKTS, 1,
+				 &data);
+	s->tx_packets += data;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_IN_OCTETS, 2,
+				 &s->rx_bytes);
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_OCTETS, 2,
+				 &s->tx_bytes);
+
+	/* if{In,Out}Octets includes FCS - remove it */
+	s->rx_bytes -= 4 * s->rx_packets;
+	s->tx_bytes -= 4 * s->tx_packets;
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_DROP_EVENTS, 1,
+				 &s->rx_dropped);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_IF_OUT_DISCARDS, 1,
+				 &s->tx_dropped);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_COLLISIONS, 1,
+				 &s->collisions);
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_FRAGMENTS, 1,
+				 &s->rx_length_errors);
+	rtl960x_mib_counter_read(priv, port, RTL960X_ETHER_STATS_JABBERS, 1,
+				 &data);
+	s->rx_length_errors += data;
+
+	s->rx_errors = s->rx_length_errors;
+
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_EXCESSIVE_COLLISIONS, 1,
+				 &s->tx_aborted_errors);
+	rtl960x_mib_counter_read(priv, port, RTL960X_DOT3_STATS_LATE_COLLISIONS, 1,
+				 &s->tx_window_errors);
+
+	s->tx_errors = s->tx_aborted_errors + s->tx_window_errors;
+}
+
 /*
  * A learn limit of 0 disables learning; the over-limit action is
  * forward-without-learning, so the port keeps forwarding.
@@ -127,6 +799,56 @@ static int rtl960x_port_set_learning(struct rtl960x_dsa *priv, int port,
 
 	return regmap_assign_bits(priv->map, RTL960X_LUT_LRN_LIMITNO_REG(port),
 				  RTL960X_LUT_LRN_LIMITNO_MASK(port), enable);
+}
+
+static int rtl960x_port_set_ucast_flood(struct rtl960x_dsa *priv, int port,
+					bool enable)
+{
+	/* Frames with unknown unicast DA will be flooded to a programmable
+	 * port mask that by default includes all ports. Add or remove
+	 * the specified port from this port mask accordingly.
+	 */
+	return regmap_assign_bits(priv->map, RTL960X_UNKNOWN_UNICAST_FLOOD,
+				  BIT(port), enable);
+}
+
+static int rtl960x_port_set_mcast_flood(struct rtl960x_dsa *priv, int port,
+					bool enable)
+{
+	return regmap_assign_bits(priv->map, RTL960X_UNKNOWN_MULTICAST_FLOOD,
+				  BIT(port), enable);
+}
+
+static int rtl960x_port_set_bcast_flood(struct rtl960x_dsa *priv, int port,
+					bool enable)
+{
+	return regmap_assign_bits(priv->map, RTL960X_UNKNOWN_BROADCAST_FLOOD,
+				  BIT(port), enable);
+}
+
+/**
+ * rtl960x_setup_port_flood_control() - setup default flood control for a port
+ * @priv: rtl960x_dsa pointer
+ * @port: port index
+ *
+ * This function enables flooding for a given port.
+ *
+ * Context: Can sleep.
+ * Return: 0 on success, negative value for failure.
+ */
+static int rtl960x_setup_port_flood_control(struct rtl960x_dsa *priv, int port)
+{
+	int ret;
+
+	ret = rtl960x_port_set_ucast_flood(priv, port, true);
+	if (ret)
+		return ret;
+
+	ret = rtl960x_port_set_mcast_flood(priv, port, true);
+	if (ret)
+		return ret;
+
+	return rtl960x_port_set_bcast_flood(priv, port, true);
 }
 
 static void rtl960x_port_fast_age(struct dsa_switch *ds, int port)
@@ -182,7 +904,58 @@ static enum dsa_tag_protocol rtl960x_dsa_get_tag_protocol(struct dsa_switch *ds,
 							  int port,
 							  enum dsa_tag_protocol mp)
 {
-	return DSA_TAG_PROTO_RTL_OTTO;
+	return DSA_TAG_PROTO_RTL8_4AP;
+}
+
+/**
+ * rtl960x_setup_user_mdio() - register the user mii bus driver
+ * @ds: DSA switch associated with this user_mii_bus
+ *
+ * Registers the MDIO bus for built-in Ethernet PHYs, and associates it with
+ * the mandatory 'mdio' child OF node of the switch.
+ *
+ * Context: Can sleep.
+ * Return: 0 on success, negative value for failure.
+ */
+static int rtl960x_setup_user_mdio(struct dsa_switch *ds)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+	struct device_node *mdio_np;
+	struct mii_bus *bus;
+	int ret = 0;
+
+	mdio_np = of_get_child_by_name(priv->dev->of_node, "mdio");
+	if (!mdio_np) {
+		dev_err(priv->dev, "no MDIO bus node\n");
+		return -ENODEV;
+	}
+
+	bus = devm_mdiobus_alloc(priv->dev);
+	if (!bus) {
+		ret = -ENOMEM;
+		goto err_put_node;
+	}
+
+	bus->priv = priv;
+	bus->name = "Realtek user MII";
+	bus->read = rtl960x_user_mdio_read;
+	bus->write = rtl960x_user_mdio_write;
+	bus->read_c45 = rtl960x_user_mdio_read_c45;
+	bus->write_c45 = rtl960x_user_mdio_write_c45;
+	snprintf(bus->id, MII_BUS_ID_SIZE, "%s:user_mii", dev_name(priv->dev));
+	bus->parent = priv->dev;
+
+	ret = devm_of_mdiobus_register(priv->dev, bus, mdio_np);
+	if (ret) {
+		dev_err(priv->dev, "unable to register MDIO bus %s\n",
+			bus->id);
+		goto err_put_node;
+	}
+
+err_put_node:
+	of_node_put(mdio_np);
+
+	return ret;
 }
 
 static int rtl960x_dsa_setup(struct dsa_switch *ds)
@@ -207,6 +980,11 @@ static int rtl960x_dsa_setup(struct dsa_switch *ds)
 			return ret;
 
 		ret = rtl960x_port_set_learning(priv, dp->index, false);
+		if (ret)
+			return ret;
+
+		/* Enable all types of flooding */
+		ret = rtl960x_setup_port_flood_control(priv, dp->index);
 		if (ret)
 			return ret;
 
@@ -239,8 +1017,25 @@ static int rtl960x_dsa_setup(struct dsa_switch *ds)
 
 	ds->assisted_learning_on_cpu_port = true;
 
+	ret = rtl960x_port_mib_reset(priv, user_ports | cpu_ports);
+	if (ret)
+		return ret;
+
 	/* Every user port starts standalone (see rtl960x_vlan_setup). */
-	return rtl960x_vlan_setup(ds);
+	ret = rtl960x_vlan_setup(ds);
+	if (ret)
+		return ret;
+
+	/*
+	 * PHY_PATCH_DONE enables PHY control via SoC. This is required for PHY
+	 * access, including patching and must be set before the PHYs are probed.
+	 */
+	ret = regmap_set_bits(priv->map, RTL960X_WRAP_GPHY_MISC,
+			      RTL960X_PHY_PATCH_DONE);
+	if (ret)
+		return ret;
+
+	return rtl960x_setup_user_mdio(ds);
 }
 
 static int rtl960x_port_bridge_join(struct dsa_switch *ds, int port,
@@ -361,8 +1156,12 @@ static int rtl960x_port_pre_bridge_flags(struct dsa_switch *ds, int port,
 					 struct switchdev_brport_flags flags,
 					 struct netlink_ext_ack *extack)
 {
-	/* Flooding follows the hardware defaults (everything is flooded). */
-	if (flags.mask & ~BR_LEARNING)
+	struct rtl960x_dsa *priv = ds->priv;
+
+	dev_dbg(priv->dev, "pre_bridge_flags port:%d flags:%lx supported:%lx\n",
+		port, flags.mask, RTL960X_SUPPORTED_BRIDGE_FLAGS);
+
+	if (flags.mask & ~RTL960X_SUPPORTED_BRIDGE_FLAGS)
 		return -EINVAL;
 
 	return 0;
@@ -373,10 +1172,29 @@ static int rtl960x_port_bridge_flags(struct dsa_switch *ds, int port,
 				     struct netlink_ext_ack *extack)
 {
 	struct rtl960x_dsa *priv = ds->priv;
+	bool enable;
+	int ret;
 
-	if (flags.mask & BR_LEARNING)
-		return rtl960x_port_set_learning(priv, port,
-						 !!(flags.val & BR_LEARNING));
+	if (flags.mask & BR_LEARNING) {
+		enable = !!(flags.val & BR_LEARNING);
+		ret = rtl960x_port_set_learning(priv, port, enable);
+		if (ret)
+			return ret;
+	}
+
+	if (flags.mask & BR_FLOOD) {
+		enable = !!(flags.val & BR_FLOOD);
+		ret = rtl960x_port_set_ucast_flood(priv, port, enable);
+		if (ret)
+			return ret;
+	}
+
+	if (flags.mask & BR_BCAST_FLOOD) {
+		enable = !!(flags.val & BR_BCAST_FLOOD);
+		ret = rtl960x_port_set_bcast_flood(priv, port, enable);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -435,6 +1253,28 @@ rtl960x_dsa_preferred_default_local_cpu_port(struct dsa_switch *ds)
 	return NULL;
 }
 
+static int rtl960x_port_change_mtu(struct dsa_switch *ds, int port,
+				   int new_mtu)
+{
+	struct rtl960x_dsa *priv = ds->priv;
+	int frame_size;
+
+	frame_size = new_mtu + RTL960X_FRAME_OVERHEAD;
+
+	dev_dbg(priv->dev, "port %d changing mtu to %d (frame size: %d)\n",
+		port, new_mtu, frame_size);
+
+	return regmap_update_bits(priv->map, RTL960X_ACCEPT_MAX_LEN(port),
+				  RTL960X_ACCEPT_MAX_LEN_MASK,
+				  FIELD_PREP(RTL960X_ACCEPT_MAX_LEN_MASK,
+					     frame_size));
+}
+
+static int rtl960x_port_max_mtu(struct dsa_switch *ds, int port)
+{
+	return RTL960X_MAX_PACKET_LENGTH - RTL960X_FRAME_OVERHEAD;
+}
+
 static void rtl960x_dsa_mac_config(struct phylink_config *config,
 				   unsigned int mode,
 				   const struct phylink_link_state *state)
@@ -484,6 +1324,17 @@ static const struct dsa_switch_ops rtl960x_dsa_ops = {
 	.port_fdb_add		= rtl960x_port_fdb_add,
 	.port_fdb_del		= rtl960x_port_fdb_del,
 	.port_fdb_dump		= rtl960x_port_fdb_dump,
+	.get_strings		= rtl960x_get_strings,
+	.get_ethtool_stats	= rtl960x_get_ethtool_stats,
+	.get_sset_count		= rtl960x_get_sset_count,
+	.get_eth_phy_stats	= rtl960x_get_phy_stats,
+	.get_eth_mac_stats	= rtl960x_get_mac_stats,
+	.get_eth_ctrl_stats	= rtl960x_get_ctrl_stats,
+	.get_rmon_stats		= rtl960x_get_rmon_stats,
+	.get_stats64		= rtl960x_get_stats64,
+	.get_pause_stats	= rtl960x_get_pause_stats,
+	.port_change_mtu	= rtl960x_port_change_mtu,
+	.port_max_mtu		= rtl960x_port_max_mtu,
 };
 
 static int rtl960x_dsa_probe(struct platform_device *pdev)
@@ -509,6 +1360,10 @@ static int rtl960x_dsa_probe(struct platform_device *pdev)
 	priv->ds = ds;
 
 	ret = devm_mutex_init(dev, &priv->l2_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &priv->map_lock);
 	if (ret)
 		return ret;
 
