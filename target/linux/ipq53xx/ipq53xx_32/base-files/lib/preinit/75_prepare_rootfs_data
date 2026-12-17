@@ -1,0 +1,94 @@
+#!/bin/sh
+# Prepare unified mtd-concat "ubi_data" (mtd20 rootfs_1 + mtd23 overlay) as ubi1:rootfs_data
+# before 80_mount_root runs mount_root. Skipped when running from initramfs.
+
+b2_mknod_sysfs() {
+	local devpath="$1"
+	local sysdev="$2"
+	[ -c "$devpath" ] && return 0
+	[ -r "$sysdev" ] || return 1
+	local devid="$(cat "$sysdev" 2>/dev/null)"
+	local maj="${devid%%:*}"
+	local min="${devid##*:}"
+	[ -n "$maj" ] && [ -n "$min" ] && mknod "$devpath" c "$maj" "$min" 2>/dev/null
+}
+
+b2_find_ubi_for_mtd() {
+	local target_mtd="$1"
+	local d
+	for d in /sys/class/ubi/ubi*; do
+		[ -r "$d/mtd_num" ] || continue
+		if [ "$(cat "$d/mtd_num" 2>/dev/null)" = "$target_mtd" ]; then
+			basename "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+b2_find_vol_on_ubi() {
+	local ubidev="$1"
+	local want="$2"
+	local d
+	for d in /sys/class/ubi/"${ubidev}"_*; do
+		[ -r "$d/name" ] || continue
+		if [ "$(cat "$d/name" 2>/dev/null)" = "$want" ]; then
+			basename "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+b2_count_vols_on_ubi() {
+	local ubidev="$1"
+	local c=0 d
+	for d in /sys/class/ubi/"${ubidev}"_*; do
+		[ -r "$d/name" ] && c=$((c + 1))
+	done
+	echo "$c"
+}
+
+prepare_b2_rootfs_data() {
+	local mtd_idx
+	mtd_idx="$(grep '"ubi_data"' /proc/mtd 2>/dev/null | awk -F: '{print substr($1,4)}')"
+	[ -n "$mtd_idx" ] || return 0
+
+	b2_mknod_sysfs /dev/ubi_ctrl /sys/class/misc/ubi_ctrl/dev
+
+	local ubidev=""
+	ubidev="$(b2_find_ubi_for_mtd "$mtd_idx")"
+
+	if [ -z "$ubidev" ]; then
+		if ! ubiattach /dev/ubi_ctrl -d 1 -m "$mtd_idx" -O 2048 >/dev/null 2>&1; then
+			# First-time migration from legacy separate mtd20/mtd23 UBI images:
+			# ubiformat skips bad blocks cleanly across the concatenated MTD.
+			[ -c /dev/kmsg ] && echo "<5>b2-overlay: formatting unified ubi_data on /dev/mtd${mtd_idx}" > /dev/kmsg
+			ubiformat "/dev/mtd${mtd_idx}" -s 2048 -O 2048 -y >/dev/null 2>&1 || return 1
+			ubiattach /dev/ubi_ctrl -d 1 -m "$mtd_idx" -O 2048 >/dev/null 2>&1 || return 1
+		fi
+		ubidev="$(b2_find_ubi_for_mtd "$mtd_idx")"
+		[ -n "$ubidev" ] || return 1
+	fi
+
+	b2_mknod_sysfs "/dev/${ubidev}" "/sys/class/ubi/${ubidev}/dev"
+
+	local voldev
+	voldev="$(b2_find_vol_on_ubi "$ubidev" "rootfs_data")"
+	if [ -z "$voldev" ]; then
+		local vcnt="$(b2_count_vols_on_ubi "$ubidev")"
+		if [ "$vcnt" = "0" ]; then
+			[ -c /dev/kmsg ] && echo "<5>b2-overlay: creating rootfs_data volume on /dev/${ubidev}" > /dev/kmsg
+			ubimkvol "/dev/${ubidev}" -N rootfs_data -m >/dev/null 2>&1 || return 1
+			voldev="$(b2_find_vol_on_ubi "$ubidev" "rootfs_data")"
+		else
+			[ -c /dev/kmsg ] && echo "<4>b2-overlay: ${ubidev} has unexpected volumes without rootfs_data; refusing auto-wipe" > /dev/kmsg
+			return 0
+		fi
+	fi
+
+	[ -n "$voldev" ] && b2_mknod_sysfs "/dev/${voldev}" "/sys/class/ubi/${voldev}/dev"
+	return 0
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main prepare_b2_rootfs_data

@@ -2676,6 +2676,12 @@
 		};
 	};
 
+	virtual_ubi_data {
+		compatible = "mtd-concat";
+		label = "ubi_data";
+		device-names = "rootfs_1", "overlay";
+	};
+
 	aliases {
 		serial0 = "/soc/serial@78af000";
 		serial1 = "/soc/serial@78b0000";
@@ -2685,6 +2691,6 @@
 
 	chosen {
 		stdout-path = "serial0";
-		bootargs-append = " clk_ignore_unused vmalloc=1G";
+		bootargs-append = " ubi.mtd=ubi_data,2048 clk_ignore_unused vmalloc=1G";
 	};
 };

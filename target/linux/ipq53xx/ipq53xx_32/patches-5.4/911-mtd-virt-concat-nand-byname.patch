@@ -1,0 +1,79 @@
+--- a/drivers/mtd/mtdconcat.c
++++ b/drivers/mtd/mtdconcat.c
+@@ -638,6 +638,9 @@
+ 	concat->mtd.subpage_sft = subdev[0]->subpage_sft;
+ 	concat->mtd.oobsize = subdev[0]->oobsize;
+ 	concat->mtd.oobavail = subdev[0]->oobavail;
++	concat->mtd.ecc_strength = subdev[0]->ecc_strength;
++	concat->mtd.ecc_step_size = subdev[0]->ecc_step_size;
++	concat->mtd.bitflip_threshold = subdev[0]->bitflip_threshold;
+ 	if (subdev[0]->_writev)
+ 		concat->mtd._writev = concat_writev;
+ 	if (subdev[0]->_read_oob)
+--- a/drivers/mtd/composite/virt_concat.c
++++ b/drivers/mtd/composite/virt_concat.c
+@@ -58,11 +58,18 @@
+ 	struct of_phandle_iterator it;
+ 	struct of_virt_concat *info;
+ 	struct mtd_info *mtd;
+-	int err = 0, count;
++	const char *label = NULL;
++	const char *name;
++	bool by_name = false;
++	int err = 0, count, i;
+ 
+ 	count = of_count_phandle_with_args(node, "devices", NULL);
+-	if (count <= 0)
+-		return -EINVAL;
++	if (count <= 0) {
++		count = of_property_count_strings(node, "device-names");
++		if (count <= 0)
++			return -EINVAL;
++		by_name = true;
++	}
+ 
+ 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
+ 	if (!info)
+@@ -76,19 +83,34 @@
+ 
+ 	platform_set_drvdata(pdev, info);
+ 
+-	of_for_each_phandle(&it, err, node, "devices", NULL, 0) {
+-		mtd = get_mtd_device_by_node(it.node);
+-		if (IS_ERR(mtd)) {
+-			of_node_put(it.node);
+-			err = -EPROBE_DEFER;
+-			goto err_remove;
++	if (by_name) {
++		for (i = 0; i < count; i++) {
++			err = of_property_read_string_index(node, "device-names", i, &name);
++			if (err)
++				goto err_remove;
++			mtd = get_mtd_device_nm(name);
++			if (IS_ERR(mtd)) {
++				err = -EPROBE_DEFER;
++				goto err_remove;
++			}
++			info->devices[info->num_devices++] = mtd;
+ 		}
++	} else {
++		of_for_each_phandle(&it, err, node, "devices", NULL, 0) {
++			mtd = get_mtd_device_by_node(it.node);
++			if (IS_ERR(mtd)) {
++				of_node_put(it.node);
++				err = -EPROBE_DEFER;
++				goto err_remove;
++			}
+ 
+-		info->devices[info->num_devices++] = mtd;
++			info->devices[info->num_devices++] = mtd;
++		}
+ 	}
+ 
++	of_property_read_string(node, "label", &label);
+ 	info->cmtd = mtd_concat_create(info->devices, info->num_devices,
+-				       dev_name(&pdev->dev));
++				       label ? label : dev_name(&pdev->dev));
+ 	if (!info->cmtd) {
+ 		err = -ENXIO;
+ 		goto err_remove;

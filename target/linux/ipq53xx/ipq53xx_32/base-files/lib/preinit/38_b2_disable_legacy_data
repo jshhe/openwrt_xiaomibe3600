@@ -1,0 +1,23 @@
+#!/bin/sh
+# Disable legacy mtd23 /data UBI mount when unified mtd-concat "ubi_data" is active,
+# and keep /data subdirectories present on the unified overlay for vendor daemons.
+
+if grep -q '"ubi_data"' /proc/mtd 2>/dev/null; then
+	pi_overlay_fs_type="none"
+fi
+
+b2_setup_unified_data_dirs() {
+	grep -q '"ubi_data"' /proc/mtd 2>/dev/null || return 0
+	pi_overlay_fs_type="none"
+
+	mkdir -p /data/userdisk /data/usr/log /data/usr/app
+	if [ -d /userdisk ] && ! grep -q ' /userdisk ' /proc/mounts 2>/dev/null; then
+		mount -o bind /data/userdisk /userdisk 2>/dev/null || true
+	fi
+	if [ -d /readonly ] && [ -d /userdisk ]; then
+		mkdir -p /userdisk/data
+		mount --bind /readonly /userdisk/data 2>/dev/null || true
+	fi
+}
+
+boot_hook_add preinit_mount_root b2_setup_unified_data_dirs

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (C) 2026 OpenWrt.org
-# Move sysupgrade configuration archive from persistent /data to rootfs
+# Move sysupgrade configuration archive from persistent /overlay (B2) or /data (legacy) to /
 
 move_config() {
 	local backup_file="sysupgrade.tgz"
@@ -9,7 +9,11 @@ move_config() {
 		backup_file="${BACKUP_FILE:-sysupgrade.tgz}"
 	}
 
-	if [ -f "/data/$backup_file" ]; then
+	if [ -f "/overlay/$backup_file" ]; then
+		[ -c /dev/kmsg ] && echo "<5>sysupgrade: staging backup from /overlay/$backup_file to /$backup_file" > /dev/kmsg
+		mv -f "/overlay/$backup_file" "/$backup_file"
+		sync
+	elif [ -f "/data/$backup_file" ]; then
 		[ -c /dev/kmsg ] && echo "<5>sysupgrade: staging backup from /data/$backup_file to /$backup_file" > /dev/kmsg
 		mv -f "/data/$backup_file" "/$backup_file"
 		sync

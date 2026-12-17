@@ -89,11 +89,23 @@ unload_modules() {
 	done
 }
 
+is_initramfs_rescue() {
+	! grep -q ' /rom ' /proc/mounts 2>/dev/null
+}
+
 start() {
+	if is_initramfs_rescue; then
+		logger -t qca-wifi "Skipping QCA Wi-Fi Q6 startup in initramfs rescue mode"
+		return 0
+	fi
 	load_modules
 }
 
 boot() {
+	if is_initramfs_rescue; then
+		logger -t qca-wifi "Skipping QCA Wi-Fi Q6 startup in initramfs rescue mode"
+		return 0
+	fi
 	load_modules
 }
 

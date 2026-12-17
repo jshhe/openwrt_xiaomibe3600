@@ -82,6 +82,10 @@ define Device/xiaomi-rd15
 	DEVICE_PACKAGES := $(QSDK_PACKAGES) kmod-yt-phy-driver qca-firmware-vendor-rd15
 endef
 
+define Image/BuildKernel/Initramfs
+	@echo "-=RB=-Image/BuildKernel/Initramfs: handled by Device/Build/initramfs for ipq53xx_32"
+endef
+
 define Device/xiaomi-rd16
 	DEVICE_MODEL := Router BE3600 (RD16)
 	SUPPORTED_DEVICES := qcom,ipq5332-ap-mi04.1-c2 xiaomi,be3600-rd16 xiaomi,rd16
@@ -92,6 +96,8 @@ define Device/xiaomi-rd16
 	KERNEL_LOADADDR := 0x40008000
 	KERNEL_ENTRY := 0x40008000
 	KERNEL := kernel-bin | lzma | fit-rd16 lzma $$(KDIR)/image-$$(DEVICE_DTS).dtb
+	KERNEL_INITRAMFS_SUFFIX := -uImage.itb
+	NO_ROOTFS_DATA := 1
 	UBINIZE_PARTS := kernel=:$(KDIR)/$$(DEVICE_NAME)-kernel.bin
 	DEVICE_PACKAGES := $(QSDK_PACKAGES) qca-firmware-vendor-rd16
 endef
