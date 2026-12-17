@@ -1,5 +1,5 @@
 #!/bin/sh
-# Xiaomi Router BE3600 (RD15/RD16) Wi-Fi Configuration Generator
+# Xiaomi Router BE3600 (RD15/RD16) Wi-Fi 7 MLO Configuration Generator
 
 generate_wireless_config() {
 	local target_file="${1:-/etc/config/wireless}"
@@ -29,10 +29,7 @@ generate_wireless_config() {
 		;;
 	esac
 
-	local ssid_2g="OpenWrt_${model}_2.4G"
-	local ssid_5g="OpenWrt_${model}_5G"
-	local guest_2g="OpenWrt_${model}_Guest_2.4G"
-	local guest_5g="OpenWrt_${model}_Guest_5G"
+	local ssid_mlo="OpenWrt_${model}_MLO"
 
 	_output() {
 		cat << EOF
@@ -51,10 +48,11 @@ config wifi-iface 'default_radio0'
 	option device 'radio0'
 	option network 'lan'
 	option mode 'ap'
-	option ssid '$ssid_2g'
+	option ssid '$ssid_mlo'
 	option encryption 'sae-mixed'
 	option key '12345678'
 	option ifname 'ath0'
+	option mlo '1'
 
 config wifi-device 'radio1'
 	option type 'mac80211'
@@ -70,45 +68,17 @@ config wifi-iface 'default_radio1'
 	option device 'radio1'
 	option network 'lan'
 	option mode 'ap'
-	option ssid '$ssid_5g'
+	option ssid '$ssid_mlo'
 	option encryption 'sae-mixed'
 	option key '12345678'
 	option ifname 'ath1'
-
-config wifi-iface 'guest_radio0'
-	option device 'radio0'
-	option network 'guest'
-	option mode 'ap'
-	option ssid '$guest_2g'
-	option encryption 'psk2'
-	option key '12345678'
-	option ifname 'ath02'
-	option isolate '1'
-	option disabled '1'
-
-config wifi-iface 'guest_radio1'
-	option device 'radio1'
-	option network 'guest'
-	option mode 'ap'
-	option ssid '$guest_5g'
-	option encryption 'psk2'
-	option key '12345678'
-	option ifname 'ath12'
-	option isolate '1'
-	option disabled '1'
+	option mlo '1'
 EOF
 	}
 
 	if [ "$target_file" = "-" ]; then
 		_output
 	else
-		mkdir -p "$(dirname "$target_file")"
 		_output > "$target_file"
 	fi
 }
-
-case "$0" in
-	*qcawifi_generate.sh*)
-		generate_wireless_config "$@"
-		;;
-esac

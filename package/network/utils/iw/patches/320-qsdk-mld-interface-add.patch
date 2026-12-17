@@ -1,0 +1,90 @@
+From: Xiaomi BE3600 OpenWrt QSDK MLO
+Subject: [PATCH] iw: support Qualcomm QSDK 12.x MLD interface attributes (mld_addr/mld_iface)
+
+--- a/nl80211.h
++++ b/nl80211.h
+@@ -3492,6 +3492,10 @@
+ 
+ 	/* add attributes here, update the policy in nl80211.c */
+ 
++	/* Qualcomm QSDK 12.x MLD interface attributes (kernel 5.4.213 ABI) */
++	NL80211_ATTR_QSDK_MLD_MAC = 351,
++	NL80211_ATTR_QSDK_MLD_REFERENCE = 352,
++
+ 	__NL80211_ATTR_AFTER_LAST,
+ 	NUM_NL80211_ATTR = __NL80211_ATTR_AFTER_LAST,
+ 	NL80211_ATTR_MAX = __NL80211_ATTR_AFTER_LAST - 1
+--- a/interface.c
++++ b/interface.c
+@@ -273,7 +273,10 @@
+ 	enum nl80211_iftype type;
+ 	int tpset;
+ 	unsigned char mac_addr[ETH_ALEN];
++	unsigned char mld_mac_addr[ETH_ALEN];
++	char *mld_iface = NULL;
+ 	int found_mac = 0;
++	int found_mld_mac = 0;
+ 
+ 	if (argc < 1)
+ 		return 1;
+@@ -324,6 +327,28 @@
+ 				fprintf(stderr, "flags error\n");
+ 				return 2;
+ 			}
++		} else if (strcmp(argv[0], "mld_addr") == 0) {
++			argc--;
++			argv++;
++			if (!argc || mac_addr_a2n(mld_mac_addr, argv[0])) {
++				fprintf(stderr, "Invalid MLD MAC address\n");
++				return 2;
++			}
++			argc--;
++			argv++;
++			found_mld_mac = 1;
++			goto try_another;
++		} else if (strcmp(argv[0], "mld_iface") == 0) {
++			argc--;
++			argv++;
++			if (!argc || !argv[0][0]) {
++				fprintf(stderr, "Invalid MLD interface name\n");
++				return 2;
++			}
++			mld_iface = argv[0];
++			argc--;
++			argv++;
++			goto try_another;
+ 		} else if (strcmp(argv[0], "radios") == 0) {
+ 			argc--;
+ 			argv++;
+@@ -333,6 +358,7 @@
+ 			}
+ 			argc--;
+ 			argv++;
++			goto try_another;
+ 		} else {
+ 			return 1;
+ 		}
+@@ -347,6 +373,10 @@
+ 		NLA_PUT(msg, NL80211_ATTR_MESH_ID, strlen(mesh_id), mesh_id);
+ 	if (found_mac)
+ 		NLA_PUT(msg, NL80211_ATTR_MAC, ETH_ALEN, mac_addr);
++	if (found_mld_mac)
++		NLA_PUT(msg, NL80211_ATTR_QSDK_MLD_MAC, ETH_ALEN, mld_mac_addr);
++	if (mld_iface)
++		NLA_PUT_STRING(msg, NL80211_ATTR_QSDK_MLD_REFERENCE, mld_iface);
+ 
+ 	return 0;
+  nla_put_failure:
+@@ -478,6 +508,12 @@
+ 		mac_addr_n2a(mac_addr, nla_data(tb_msg[NL80211_ATTR_MAC]));
+ 		printf("%s\taddr %s\n", indent, mac_addr);
+ 	}
++	if (tb_msg[NL80211_ATTR_QSDK_MLD_MAC]) {
++		char mld_mac[20];
++		mac_addr_n2a(mld_mac, nla_data(tb_msg[NL80211_ATTR_QSDK_MLD_MAC]));
++		if (strcmp(mld_mac, "00:00:00:00:00:00") != 0)
++			printf("%s\tmld_addr %s\n", indent, mld_mac);
++	}
+ 	if (tb_msg[NL80211_ATTR_SSID]) {
+ 		printf("%s\tssid ", indent);
+ 		print_ssid_escaped(nla_len(tb_msg[NL80211_ATTR_SSID]),

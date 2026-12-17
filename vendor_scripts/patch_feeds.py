@@ -158,6 +158,10 @@ def main():
 
 
 
+    # Patch feeds/luci wireless.js to expose Wi-Fi 7 MLO toggle on AP interfaces
+    luci_wireless_js = os.path.join(repo_root, "feeds/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js")
+    patch_luci_wireless_mlo(luci_wireless_js)
+
     print("[patch_feeds] Feed patching complete.")
 
 def patch_forkop_apply_uc(apply_uc_path):
@@ -224,6 +228,45 @@ def patch_argon_makefile(makefile_path):
         return True
     else:
         print(f"[patch_feeds] Warning: Target block not found in {makefile_path}")
+        return False
+
+
+def patch_luci_wireless_mlo(wireless_js_path):
+    if not os.path.isfile(wireless_js_path):
+        print(f"[patch_feeds] Note: {wireless_js_path} not found, skipping.")
+        return False
+
+    with open(wireless_js_path, 'r', encoding='utf-8') as f:
+        content = f.read()
+
+    if "form.Flag, 'mlo'" in content:
+        print(f"[patch_feeds] Already patched: {wireless_js_path} (Wi-Fi 7 MLO toggle)")
+        return True
+
+    anchor = (
+        "\t\t\t\t\to = ss.taboption('general', form.Flag, 'wmm', _('WMM Mode'), "
+        "_('Where Wi-Fi Multimedia (WMM) Mode QoS is disabled, clients may be limited to 802.11a/802.11g rates.'));\n"
+        "\t\t\t\t\to.depends('mode', 'ap');\n"
+        "\t\t\t\t\to.depends('mode', 'ap-wds');\n"
+        "\t\t\t\t\to.default = o.enabled;"
+    )
+    addition = (
+        anchor
+        + "\n\n"
+        + "\t\t\t\t\to = ss.taboption('general', form.Flag, 'mlo', _('Wi-Fi 7 MLO'), "
+        + "_('Enable 802.11be Multi-Link Operation across 2.4 GHz and 5 GHz (requires matching SSID, network, 11be/EHT mode, and WPA3/SAE encryption on both radios).'));\n"
+        + "\t\t\t\t\to.depends('mode', 'ap');\n"
+        + "\t\t\t\t\to.depends('mode', 'ap-wds');\n"
+        + "\t\t\t\t\to.rmempty = true;"
+    )
+    if anchor in content:
+        content = content.replace(anchor, addition, 1)
+        with open(wireless_js_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+        print(f"[patch_feeds] Successfully patched: {wireless_js_path} (added Wi-Fi 7 MLO toggle)")
+        return True
+    else:
+        print(f"[patch_feeds] Warning: WMM anchor not found in {wireless_js_path}")
         return False
 
 if __name__ == "__main__":

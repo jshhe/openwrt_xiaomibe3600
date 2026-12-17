@@ -1,0 +1,29 @@
+#!/bin/sh
+# Derive deterministic Locally Administered MLD MAC address from LAN MAC
+# $1: mld_id (hostap=1, bh_ap=2, bh_sta=3, default=7)
+
+if [ -z "$1" ]; then
+	echo "Usage: $0 <hostap|bh_ap|bh_sta>" >&2
+	exit 1
+fi
+
+lan_mac="$(/sbin/getmac lan 2>/dev/null)"
+[ -z "$lan_mac" ] && lan_mac="$(cat /sys/class/net/br-lan/address 2>/dev/null)"
+[ -z "$lan_mac" ] && lan_mac="$(cat /sys/class/net/eth0/address 2>/dev/null)"
+if [ -z "$lan_mac" ]; then
+	echo "Error: unable to determine base LAN MAC address" >&2
+	exit 1
+fi
+
+case "$1" in
+	hostap) mld_id=1 ;;
+	bh_ap)  mld_id=2 ;;
+	bh_sta) mld_id=3 ;;
+	*)      mld_id=7 ;;
+esac
+
+mac_prefix="${lan_mac%%:*}"
+mac_postfix="${lan_mac#*:}"
+mac_dec=$(printf '%d' "0x${mac_prefix}")
+new_mac_dec=$(( ((mac_dec | 0x02) + mld_id * 16) & 0xFF ))
+printf '%.2x:%s' "$new_mac_dec" "$mac_postfix"

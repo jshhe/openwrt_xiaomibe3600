@@ -81,7 +81,7 @@ handle_mesh_button() {
 		for sock in /var/run/hostapd/ath*; do
 			[ -S "$sock" ] || continue
 			local ifname=$(basename "$sock")
-			# Exclude secondary guest interfaces (ath02, ath12)
+			# Exclude secondary VAP interfaces (ath02, ath12, ath03, ath13)
 			case "$ifname" in
 				*2|*3) continue ;;
 			esac

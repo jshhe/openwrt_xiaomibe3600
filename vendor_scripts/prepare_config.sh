@@ -29,14 +29,14 @@ enable TARGET_PER_DEVICE_ROOTFS
 case "$TARGET_MODEL" in
     rd16)
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk
-        enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk-singbox
+        disable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk-singbox
         ;;
     all)
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd15-qsdk
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd15-qsdk-singbox
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd15-qsdk-dev
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk
-        enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk-singbox
+        disable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd16-qsdk-singbox
         ;;
     *)
         enable TARGET_DEVICE_ipq53xx_ipq53xx_32_DEVICE_xiaomi-rd15-qsdk
@@ -75,7 +75,8 @@ disable KERNEL_NF_CONNTRACK_TIMEOUT
 disable KERNEL_BLK_DEV_THROTTLING
 disable KERNEL_KALLSYMS
 disable KERNEL_KEYS
-enable LUCI_LANG_ru
+disable LUCI_LANG_ru
+enable LUCI_LANG_zh_Hans
 
 # Modular packages to build as standalone .ipk without embedding into ROM (=m)
 enable PACKAGE_forkop m
@@ -177,6 +178,8 @@ disable FEED_zapret2
 # Wi-Fi configuration (use classic shell netifd driver for Qualcomm QSDK 12.5)
 disable WIFI_SCRIPTS_UCODE
 enable WIFI_SCRIPTS_WPS_BUTTON_DISABLED
+disable PACKAGE_iw
+enable PACKAGE_iw-full
 
 make defconfig
 

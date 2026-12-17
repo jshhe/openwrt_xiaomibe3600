@@ -14,7 +14,7 @@ DEFAULT_PACKAGES += \
 	kmod-qca-nss-ppe-lag-mgr kmod-qca-nss-ppe-pppoe-mgr qca-ssdk-shell \
 	block-mount ethtool ip-full nand-utils \
 	luci luci-theme-bootstrap \
-	iw iwinfo kmod-qca-nss-ecm-wifi-plugin \
+	iw-full iwinfo kmod-qca-nss-ecm-wifi-plugin \
 	wifi-scripts \
 	qca-cfg80211tool-vendor qca-cnss-daemon-vendor qca-hostap-vendor \
 	qca-hostapd-cli qca-wpa-cli qca-wpa-supplicant-vendor wififw_mount_script \

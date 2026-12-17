@@ -1,0 +1,14 @@
+#!/bin/sh
+# Keep active Wi-Fi 7 MLD master netdev attached to its bridge on interface reloads
+
+[ "$ACTION" = "ifup" ] || return 0 2>/dev/null || exit 0
+[ "$INTERFACE" = "lan" ] || return 0 2>/dev/null || exit 0
+
+if [ -d /sys/class/net/hostap_mld0 ] && [ -d /sys/class/net/br-lan ]; then
+	echo 1 > /proc/sys/net/ipv6/conf/hostap_mld0/disable_ipv6 2>/dev/null || true
+	ip link set hostap_mld0 up 2>/dev/null || true
+	if [ ! -d /sys/class/net/br-lan/brif/hostap_mld0 ]; then
+		brctl addif br-lan hostap_mld0 2>/dev/null || ip link set hostap_mld0 master br-lan 2>/dev/null || true
+		logger -t hotplug-mld "Re-attached hostap_mld0 to br-lan on $INTERFACE $ACTION"
+	fi
+fi

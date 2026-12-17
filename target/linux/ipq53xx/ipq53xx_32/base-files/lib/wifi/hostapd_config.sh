@@ -6,6 +6,7 @@
 
 . /lib/functions.sh
 . /lib/wifi/qcawifi_modes.sh
+. /lib/wifi/qcawifi_mlo.sh
 
 CONF_DIR="${CONF_DIR:-/var/run}"
 mkdir -p "${CONF_DIR}/hostapd"
@@ -106,10 +107,18 @@ generate_hostapd_conf() {
 	local is_ac=$QC_IS_AC
 	local is_n=$QC_IS_N
 
+	local is_mlo=0
+	qcawifi_mlo_is_member "$ifname" && is_mlo=1
+
 	{
 		echo "driver=nl80211"
 		echo "interface=${ifname}"
-		echo "bridge=${br_dev}"
+		if [ "$is_mlo" -eq 1 ]; then
+			echo "wds_bridge=${br_dev}"
+			echo "wds_sta=1"
+		else
+			echo "bridge=${br_dev}"
+		fi
 		echo "ssid=${ssid}"
 		echo "ctrl_interface=/var/run/hostapd"
 
@@ -248,6 +257,11 @@ generate_hostapd_conf() {
 
 		echo "wmm_enabled=1"
 		echo "dtim_period=1"
+		if [ "$is_mlo" -eq 1 ]; then
+			echo "mld_mac_addr=${MLO_MAC}"
+			echo "mld_link_macs=${MLO_LINK0_MAC} ${MLO_LINK1_MAC}"
+			echo "mld_link_ids=0 1"
+		fi
 		echo "noauth_pasn_activated=1"
 		echo "owe_ptk_workaround=1"
 		# Offload probe response generation to Qualcomm firmware to ensure correct EHT/HE channel width
@@ -390,7 +404,7 @@ generate_hostapd_conf() {
 
 		# WPS (Wi-Fi Protected Setup - Push Button Configuration)
 		local default_wps=1
-		[ "$network" = "guest" -o "$isolate" -eq 1 ] && default_wps=0
+		[ "$isolate" -eq 1 ] && default_wps=0
 		case "$encryption" in
 			none|open|owe|sae|wpa3) default_wps=0 ;;
 		esac
@@ -427,6 +441,7 @@ generate_hostapd_conf() {
 }
 
 generate_all() {
+	qcawifi_mlo_detect
 	rm -f "${CONF_DIR}"/hostapd-ath*.conf "${CONF_DIR}"/hostapd-phy*.conf
 	primary_ap_used_r0=0
 	primary_ap_used_r1=0
@@ -445,6 +460,7 @@ generate_all() {
 if [ "$1" = "all" ] || [ -z "$1" ]; then
 	generate_all
 else
+	qcawifi_mlo_detect
 	config_load wireless
 	generate_hostapd_conf "$1" "$2"
 fi
