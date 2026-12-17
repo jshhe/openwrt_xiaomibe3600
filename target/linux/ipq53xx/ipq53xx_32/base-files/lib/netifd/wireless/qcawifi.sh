@@ -120,8 +120,10 @@ init_radio_device() {
 		local skip_dfs
 		skip_dfs="$(uci -q get wireless.radio1.skip_dfs)"
 		if [ "${skip_dfs:-1}" != "0" ]; then
+			# Host-side only (ignorecac + disable): NEVER send usenol 0 to Q6 FW,
+			# as WAL_PDEV_PARAM_SET_USE_NOL=0 starts a 20+1 min regulatory timer
+			# in q6_fw2 (wal_dfs.c:1125) that triggers a fatal TARGET ASSERT.
 			/usr/sbin/radartool -n -i "$wlandev" ignorecac 1 >/dev/null 2>&1 || true
-			/usr/sbin/radartool -n -i "$wlandev" usenol 0 >/dev/null 2>&1 || true
 			/usr/sbin/radartool -n -i "$wlandev" disable >/dev/null 2>&1 || true
 		fi
 	fi
