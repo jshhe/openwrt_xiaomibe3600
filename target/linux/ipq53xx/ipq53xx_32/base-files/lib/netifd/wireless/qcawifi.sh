@@ -152,26 +152,59 @@ ensure_global_hostapd() {
 }
 
 teardown_mld_stack() {
+	local mld_if="${MLO_IFNAME:-mld0}"
 	stop_global_hostapd
 	for v in ath0 ath1; do
 		if vap_is_mld_bound "$v"; then
 			rm -f "/var/run/hostapd-${v}.conf.active" "/var/run/hostapd/${v}"
-			ip link set "$v" nomaster 2>/dev/null || true
+			# Never run `ip link set nomaster` on an MLD-bound slave: let `iw dev del`
+			# invoke umac.ko's osif_mldev_link_delete_bond to release bonding/PPE LAG cleanly.
 			ip link set "$v" down 2>/dev/null || true
 			iw dev "$v" del 2>/dev/null || true
-			wlanconfig "$v" destroy 2>/dev/null || true
+			[ -d "/sys/class/net/${v}" ] && wlanconfig "$v" destroy 2>/dev/null || true
 		fi
 	done
-	if [ -d "/sys/class/net/${MLO_IFNAME:-hostap_mld0}" ]; then
-		ip link set "${MLO_IFNAME:-hostap_mld0}" nomaster 2>/dev/null || true
-		ip link set "${MLO_IFNAME:-hostap_mld0}" down 2>/dev/null || true
-		iw dev "${MLO_IFNAME:-hostap_mld0}" del 2>/dev/null || true
+	if [ -d "/sys/class/net/${mld_if}" ]; then
+		local br_entry br_name
+		for br_entry in /sys/class/net/*/brif/"${mld_if}"; do
+			[ -e "$br_entry" ] || continue
+			br_name="$(basename "$(dirname "$(dirname "$br_entry")")")"
+			brctl delif "$br_name" "$mld_if" 2>/dev/null || true
+		done
+		# Interface name MUST start with "mld" so qca_ol.ko NETDEV_DOWN notifier skips it.
+		ip link set "$mld_if" down 2>/dev/null || true
+		iw dev "$mld_if" del 2>/dev/null || true
 	fi
+	# Force fresh radio/DFS init if Q6 suspended after last VAP deletion
+	rm -f /var/run/mac80211-wifi0.init /var/run/mac80211-wifi1.init
+}
+
+schedule_partner_reload() {
+	local other_dev="$1"
+	local require_up="${2:-0}"
+	[ -n "$other_dev" ] || return 0
+	[ "$(uci -q get wireless."${other_dev}".disabled)" = "1" ] && return 0
+	local p_if="ath0"
+	[ "$other_dev" = "radio1" ] && p_if="ath1"
+	(
+		sleep 1
+		[ "$(uci -q get wireless."${other_dev}".disabled)" = "1" ] && exit 0
+		# Skip if partner radio already came back up on its own
+		[ -S "/var/run/hostapd/${p_if}" ] && exit 0
+		if [ "$require_up" = "1" ]; then
+			# Only bounce if netifd still considers partner radio up (not a global wifi down)
+			ubus call network.wireless status "{\"device\":\"${other_dev}\"}" 2>/dev/null | grep -q '"up": true' || exit 0
+		fi
+		logger -t mac80211 "Reloading partner radio ${other_dev} into standalone mode after MLO teardown"
+		ubus call network.wireless down "{\"device\":\"${other_dev}\"}" >/dev/null 2>&1 || true
+		sleep 1
+		ubus call network.wireless up "{\"device\":\"${other_dev}\"}" >/dev/null 2>&1 || true
+	) </dev/null >/dev/null 2>&1 &
 }
 
 ensure_mld_master_and_links() {
 	local br="${MLO_BRIDGE:-br-lan}"
-	local mld_if="${MLO_IFNAME:-hostap_mld0}"
+	local mld_if="${MLO_IFNAME:-mld0}"
 	local mld_mac="$MLO_MAC"
 
 	# Ensure both physical radios are initialized before creating partner MLD links
@@ -188,7 +221,7 @@ ensure_mld_master_and_links() {
 		pkill -9 -f "hostapd.*hostapd-${v}\.conf" 2>/dev/null || true
 	done
 
-	# Create or verify hostap_mld0 master netdev
+	# Create or verify mld0 master netdev
 	local cur_mld_mac=""
 	[ -r "/sys/class/net/${mld_if}/address" ] && cur_mld_mac="$(cat "/sys/class/net/${mld_if}/address" 2>/dev/null | tr 'A-Z' 'a-z')"
 	if [ ! -d "/sys/class/net/${mld_if}" ] || [ "$cur_mld_mac" != "$(echo "$mld_mac" | tr 'A-Z' 'a-z')" ]; then
@@ -224,10 +257,12 @@ ensure_mld_master_and_links() {
 			if [ -d "/sys/class/net/${pair_if}" ]; then
 				[ -S "$GLOBAL_HOSTAPD_SOCK" ] && wpa_cli -g "$GLOBAL_HOSTAPD_SOCK" raw REMOVE "$pair_if" >/dev/null 2>&1 || true
 				rm -f "/var/run/hostapd-${pair_if}.conf.active" "/var/run/hostapd/${pair_if}"
-				ip link set "$pair_if" nomaster 2>/dev/null || true
+				if ! vap_is_mld_bound "$pair_if"; then
+					ip link set "$pair_if" nomaster 2>/dev/null || true
+				fi
 				ip link set "$pair_if" down 2>/dev/null || true
 				iw dev "$pair_if" del 2>/dev/null || true
-				wlanconfig "$pair_if" destroy 2>/dev/null || true
+				[ -d "/sys/class/net/${pair_if}" ] && wlanconfig "$pair_if" destroy 2>/dev/null || true
 			fi
 			ensure_vap_netdev "$pair_dev" "$pair_if" "ap" "$pair_mac" "$pair_mode" "$pair_ch" "$mld_mac"
 		fi
@@ -666,7 +701,9 @@ mac80211_setup_vif() {
 			rm -f "/var/run/hostapd-${ifname}.pid" "/var/run/hostapd-${ifname}.conf.active" "/var/run/hostapd/${ifname}"
 			rm -f "/var/run/wpa_supplicant-${ifname}.pid" "/var/run/wpa_supplicant-${ifname}.conf.active" "/var/run/wpa_supplicant/${ifname}"
 			if [ -d "/sys/class/net/${ifname}" ]; then
-				ip link set "$ifname" nomaster 2>/dev/null || true
+				if ! vap_is_mld_bound "$ifname"; then
+					ip link set "$ifname" nomaster 2>/dev/null || true
+				fi
 				ip link set "$ifname" down 2>/dev/null || true
 				if [ "$ifname" != "ath0" ] && [ "$ifname" != "ath1" ]; then
 					iw dev "$ifname" del 2>/dev/null || true
@@ -754,12 +791,18 @@ drv_mac80211_setup() {
 	init_radio_device "$dev"
 
 	# Detect whether Wi-Fi 7 MLO pair (radio0 + radio1) is active
+	local mld_torn_down=0
+	local other_dev="radio1"
+	[ "$dev" = "radio1" ] && other_dev="radio0"
 	qcawifi_mlo_detect
 	if [ "$MLO_ACTIVE" = "1" ]; then
 		ensure_mld_master_and_links
 	else
-		if [ -d "/sys/class/net/${MLO_IFNAME}" ]; then
+		if [ -d "/sys/class/net/${MLO_IFNAME}" ] || vap_is_mld_bound ath0 || vap_is_mld_bound ath1; then
 			teardown_mld_stack
+			mld_torn_down=1
+			# Re-init this radio if Q6 stopped during MLD teardown
+			init_radio_device "$dev"
 		fi
 	fi
 
@@ -793,7 +836,9 @@ drv_mac80211_setup() {
 		# Only strip master / bring down / destroy when NEITHER AP nor STA config exists
 		if [ ! -f "/var/run/hostapd-${ifname}.conf" ] && [ ! -f "/var/run/wpa_supplicant-${ifname}.conf" ]; then
 			if [ -d "/sys/class/net/${ifname}" ]; then
-				ip link set "$ifname" nomaster 2>/dev/null || true
+				if ! vap_is_mld_bound "$ifname"; then
+					ip link set "$ifname" nomaster 2>/dev/null || true
+				fi
 				ip link set "$ifname" down 2>/dev/null || true
 				if [ "$ifname" != "ath0" ] && [ "$ifname" != "ath1" ]; then
 					iw dev "$ifname" del 2>/dev/null || true
@@ -861,9 +906,28 @@ drv_mac80211_setup() {
 	# Process configured VAPs for this device
 	for_each_interface "ap sta adhoc mesh monitor" mac80211_setup_vif
 
+	# When transitioning into MLO from single-radio change (e.g. re-enabling 2.4G while 5G was standalone),
+	# netifd only calls setup on this radio, so ensure partner MLO link is also active in global hostapd.
+	if [ "$MLO_ACTIVE" = "1" ]; then
+		local p_if="$MLO_LINK1_IFNAME"
+		[ "$dev" = "radio1" ] && p_if="$MLO_LINK0_IFNAME"
+		if [ -f "/var/run/hostapd-${p_if}.conf" ]; then
+			if [ ! -S "/var/run/hostapd/${p_if}" ] || [ ! -f "/var/run/hostapd-${p_if}.conf.active" ] || ! cmp -s "/var/run/hostapd-${p_if}.conf" "/var/run/hostapd-${p_if}.conf.active"; then
+				local p_mode
+				p_mode="$(get_target_hwmode "$other_dev" "$p_if")"
+				restart_hostapd_mlo_instance "$p_if" "$p_mode"
+				mac80211_apply_txpower "$other_dev" "$p_if" ""
+			fi
+		fi
+	fi
+
 	# Mark radio as up in netifd / ubus
 	wireless_set_up
 	lock -u "$MLD_LOCK"
+
+	if [ "$mld_torn_down" = "1" ]; then
+		schedule_partner_reload "$other_dev" 0
+	fi
 
 	# Asynchronously synchronize 802.11k neighbor reports between bands
 	(
@@ -889,16 +953,26 @@ drv_mac80211_teardown() {
 	local dev="$1"
 	local prefix="ath0"
 	local wlandev="wifi0"
+	local other_dev="radio1"
 	if [ "$dev" = "radio1" ]; then
 		prefix="ath1"
 		wlandev="wifi1"
+		other_dev="radio0"
 	fi
 	rm -f "/var/run/mac80211-${wlandev}.init"
 
 	mkdir -p /var/lock
 	lock "$MLD_LOCK"
 
-	# Stop daemons and clean up VAPs for this radio
+	# If MLO stack is currently active, tearing down either radio dissolves the MLD pair cleanly first.
+	local mld_torn_down=0
+	if [ -d /sys/class/net/mld0 ] || [ -S "$GLOBAL_HOSTAPD_SOCK" ] || vap_is_mld_bound "$prefix"; then
+		MLO_IFNAME="mld0"
+		teardown_mld_stack
+		mld_torn_down=1
+	fi
+
+	# Stop daemons and clean up remaining VAPs for this radio
 	for ifname in "${prefix}" "${prefix}1" "${prefix}2" "${prefix}3"; do
 		if [ -S "$GLOBAL_HOSTAPD_SOCK" ]; then
 			wpa_cli -g "$GLOBAL_HOSTAPD_SOCK" raw REMOVE "$ifname" >/dev/null 2>&1 || true
@@ -914,7 +988,9 @@ drv_mac80211_teardown() {
 		rm -f "/var/run/wpa_supplicant-${ifname}.pid" "/var/run/wpa_supplicant-${ifname}.conf" "/var/run/wpa_supplicant-${ifname}.conf.active" "/var/run/wpa_supplicant/${ifname}"
 
 		if [ -d "/sys/class/net/${ifname}" ]; then
-			ip link set "$ifname" nomaster 2>/dev/null || true
+			if ! vap_is_mld_bound "$ifname"; then
+				ip link set "$ifname" nomaster 2>/dev/null || true
+			fi
 			ip link set "$ifname" down 2>/dev/null || true
 			if [ "$ifname" != "ath0" ] && [ "$ifname" != "ath1" ]; then
 				iw dev "$ifname" del 2>/dev/null || true
@@ -925,13 +1001,11 @@ drv_mac80211_teardown() {
 	[ "$prefix" = "ath0" ] && rm -f "/var/run/hostapd-phy1.conf"
 	[ "$prefix" = "ath1" ] && rm -f "/var/run/hostapd-phy2.conf"
 
-	# If no MLO partner sockets remain, stop global hostapd and tear down hostap_mld0
-	if [ ! -S /var/run/hostapd/ath0 ] && [ ! -S /var/run/hostapd/ath1 ]; then
-		if [ -d /sys/class/net/hostap_mld0 ] || [ -S "$GLOBAL_HOSTAPD_SOCK" ]; then
-			teardown_mld_stack
-		fi
-	fi
 	lock -u "$MLD_LOCK"
+
+	if [ "$mld_torn_down" = "1" ]; then
+		schedule_partner_reload "$other_dev" 1
+	fi
 }
 
 add_driver mac80211

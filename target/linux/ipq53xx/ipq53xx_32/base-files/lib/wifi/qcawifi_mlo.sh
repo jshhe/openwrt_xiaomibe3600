@@ -48,7 +48,7 @@ qcawifi_mlo_find_primary_vif() {
 
 qcawifi_mlo_detect() {
 	MLO_ACTIVE=0
-	MLO_IFNAME="hostap_mld0"
+	MLO_IFNAME="mld0"
 	MLO_MAC=""
 	MLO_SEC0=""
 	MLO_SEC1=""
